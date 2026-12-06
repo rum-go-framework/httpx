@@ -39,7 +39,9 @@ type statusRecorder struct {
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
-	if !s.wroteHeader {
+	// net/http treats 1xx other than 101 as informational and lets the
+	// handler write the final header afterwards.
+	if informational := code >= 100 && code < 200 && code != http.StatusSwitchingProtocols; !informational && !s.wroteHeader {
 		s.status, s.wroteHeader = code, true
 	}
 	s.ResponseWriter.WriteHeader(code)

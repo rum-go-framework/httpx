@@ -38,9 +38,10 @@ func DecodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 // an unexpected I/O error.
 func DecodeJSONBodyLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
 	if ct := r.Header.Get("Content-Type"); ct != "" {
-		// A garbage header yields an empty media type, which is rejected too.
-		mt, _, _ := mime.ParseMediaType(ct)
-		if mt != "application/json" {
+		// ParseMediaType returns the type along with an error for bad
+		// parameters (e.g. "application/json; charset"); reject those too.
+		mt, _, err := mime.ParseMediaType(ct)
+		if err != nil || mt != "application/json" {
 			return malformed(http.StatusUnsupportedMediaType, "Content-Type header is not application/json")
 		}
 	}
@@ -52,15 +53,17 @@ func DecodeJSONBodyLimit(w http.ResponseWriter, r *http.Request, dst any, maxByt
 	if err := dec.Decode(dst); err != nil {
 		return decodeError(err)
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		// Padding after the value can push the body over the cap.
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			return decodeError(err)
-		}
+	_, err := dec.Token()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	var syntaxErr *json.SyntaxError
+	if err == nil || errors.As(err, &syntaxErr) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return malformed(http.StatusBadRequest, "Request body must only contain a single JSON value")
 	}
-	return nil
+	// Padding after the value can push the body over the cap; anything else
+	// is a read failure, not a client mistake.
+	return decodeError(err)
 }
 
 func decodeError(err error) error {

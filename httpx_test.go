@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +45,8 @@ func TestDecodeJSONBody(t *testing.T) {
 		{"too large", "", `{"A":1}`, 3, 413},
 		{"padding over cap", "", `{"A":1}` + strings.Repeat(" ", 50), 20, 413},
 		{"trailing within cap", "", `{"A":1} x`, 100, 400},
+		{"malformed parameter", "application/json; charset", `{"A":1}`, 100, 415},
+		{"garbage type", ";;", `{"A":1}`, 100, 415},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -64,6 +67,29 @@ func TestDecodeJSONBody(t *testing.T) {
 				t.Fatalf("got %v, want status %d", err, tt.status)
 			}
 		})
+	}
+}
+
+type failingBody struct{ r io.Reader }
+
+func (b failingBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err == io.EOF {
+		return n, errors.New("connection reset")
+	}
+	return n, err
+}
+
+func (failingBody) Close() error { return nil }
+
+func TestDecodeJSONBodyTrailingReadErrorIsNotClientError(t *testing.T) {
+	r := httptest.NewRequest("POST", "/", nil)
+	r.Body = failingBody{strings.NewReader(`{"A":1}`)}
+	var dst struct{ A int }
+	err := DecodeJSONBody(httptest.NewRecorder(), r, &dst)
+	var mr *MalformedRequest
+	if err == nil || errors.As(err, &mr) {
+		t.Fatalf("err = %v, want a plain I/O error", err)
 	}
 }
 
@@ -109,6 +135,22 @@ func TestHealth(t *testing.T) {
 	}
 	if w := do(h, "GET", "/other", nil); w.Body.String() != "ok" {
 		t.Fatal("other path must fall through")
+	}
+}
+
+func TestNewRateLimiterPanicsOnNonPositive(t *testing.T) {
+	for _, tt := range []struct {
+		limit  int
+		window time.Duration
+	}{{0, time.Minute}, {-1, time.Minute}, {1, 0}, {1, -time.Second}} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("NewRateLimiter(%d, %v) did not panic", tt.limit, tt.window)
+				}
+			}()
+			NewRateLimiter(tt.limit, tt.window)
+		}()
 	}
 }
 
@@ -301,6 +343,23 @@ func TestRequestLogger(t *testing.T) {
 	}
 	if rec["status"] != float64(418) || rec["bytes"] != float64(3) || rec["path"] != "/x" {
 		t.Fatalf("%v", rec)
+	}
+}
+
+func TestRequestLoggerIgnoresInformationalStatus(t *testing.T) {
+	var buf bytes.Buffer
+	h := RequestLogger(slog.New(slog.NewJSONHandler(&buf, nil)))(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	do(h, "GET", "/x", nil)
+
+	var rec map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec["status"] != float64(201) {
+		t.Fatalf("status = %v, want 201", rec["status"])
 	}
 }
 

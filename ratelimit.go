@@ -59,8 +59,14 @@ func WithMaxKeys(n int) RateLimiterOption {
 	}
 }
 
-// NewRateLimiter allows limit requests per key in each window.
+// NewRateLimiter allows limit requests per key in each window. It panics if
+// limit or window is not positive: a zero limit would silently deny
+// everything and a zero window would never count anything, so both are
+// programmer errors best caught at startup.
 func NewRateLimiter(limit int, window time.Duration, opts ...RateLimiterOption) *RateLimiter {
+	if limit <= 0 || window <= 0 {
+		panic("httpx: NewRateLimiter requires a positive limit and window")
+	}
 	rl := &RateLimiter{
 		limit:   limit,
 		window:  window,
